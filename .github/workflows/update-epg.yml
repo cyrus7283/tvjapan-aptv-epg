@@ -26,6 +26,7 @@ jobs:
       - name: Build TvJapan-compatible XMLTV
         run: |
           python3 build_epg.py --output public/epg.xml
+          gzip -9 -k public/epg.xml
           cp index.html public/index.html
           touch public/.nojekyll
 
