@@ -1,178 +1,231 @@
 #!/usr/bin/env python3
-"""Build a TvJapan-compatible XMLTV file from the skinred78 EPG."""
+"""Build a current TvJapan-compatible XMLTV file for APTV."""
 
 from __future__ import annotations
 
 import argparse
+import copy
 import re
 import tempfile
-import unicodedata
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 
 
 TVJAPAN_M3U = "https://raw.githubusercontent.com/TvJapan/iptv-jp/refs/heads/main/jp_relay.m3u"
-REFERENCE_M3U = "https://skinred78.github.io/jp-iptv-epg/jp-playlist.m3u"
-REFERENCE_EPG = "https://skinred78.github.io/jp-iptv-epg/jp-epg-merged.xml"
+KARENDA_EPG = "https://raw.githubusercontent.com/karenda-jp/etc/refs/heads/main/guides.xml"
+ANIMENOSEKAI_EPG = "https://animenosekai.github.io/japanterebi-xmltv/guide.xml"
 
-# Equivalent channel names used by the two upstream playlists.
-ALIASES = {
-    "Tokyo MX2": "TOKYO MX2 (HD 720p)",
-    "GAORA": "Gaora Sports",
-    "Space Shower TV": "Space Shower TV (HD)",
-    "Kids Station": "Kids Staton",
-    "NTV G+": "Nittele G+",
-    "NTV Plus": "Nittele Plus",
-    "Family Gekijo": "Family Gekijyo",
-    "Music On!": "Music ON TV",
-    "Action Channel": "Action Channel (AXN)",
-    "Music Japan": "Music Japan TV",
-    "Sky Stage": "Takarazuka Sky Stage",
-    "National Geographic": "National Geographic Japan",
-    "Discovery": "Discovery Channel",
-    "History Channel": "History",
+# TvJapan tvg-id -> (current EPG source, source channel id).
+# KNTV is deliberately omitted because neither current source has a reliable match.
+CHANNEL_MAP = {
+    "joakdtv.jp": ("karenda", "NHK東京・総合_jp"),
+    "joabdtv.jp": ("karenda", "NHK東京・教育_jp"),
+    "joaxdtv.jp": ("karenda", "日本テレビ_jp"),
+    "joexdtv.jp": ("karenda", "テレビ朝日_jp"),
+    "jorxdtv.jp": ("karenda", "TBS_jp"),
+    "jotxdtv.jp": ("karenda", "テレ東_jp"),
+    "jocxdtv.jp": ("karenda", "フジテレビ_jp"),
+    "tokyomx1.jp": ("karenda", "TOKYO・MX_jp"),
+    "tokyomx2.jp": ("karenda", "TOKYO・MX2_jp"),
+    "nhkbs.jp": ("karenda", "NHK・BS_jp"),
+    "bsnippontv.jp": ("karenda", "BS日テレ_jp"),
+    "bsasahi.jp": ("karenda", "BS朝日_jp"),
+    "bstbs.jp": ("karenda", "BS-TBS_jp"),
+    "bstvtokyo.jp": ("karenda", "BSテレ東_jp"),
+    "bsfuji.jp": ("karenda", "BSフジ_jp"),
+    "bs10_jp": ("karenda", "BS10_jp"),
+    "bs11.jp": ("karenda", "BS11-イレブン_jp"),
+    "bs12トゥエルビ_jp": ("karenda", "BS12トゥエルビ_jp"),
+    "nhkbsp4k.jp": ("anime", "NHKBSP4K.jp"),
+    "wowowprime.jp": ("karenda", "WOWOWプライム_jp"),
+    "wowowcinema.jp": ("karenda", "WOWOWシネマ_jp"),
+    "wowowlive.jp": ("karenda", "WOWOWライブ_jp"),
+    "bs10プレミアム_jp": ("karenda", "BS10プレミアム_jp"),
+    "jsports1.jp": ("karenda", "J-SPORTS-1_jp"),
+    "jsports2.jp": ("karenda", "J-SPORTS-2_jp"),
+    "jsports3.jp": ("karenda", "J-SPORTS-3_jp"),
+    "jsports4.jp": ("karenda", "J-SPORTS-4_jp"),
+    "greenchannel.jp": ("karenda", "グリーンチャンネル_jp"),
+    "animax.in": ("karenda", "アニマックス_jp"),
+    "nihoneigasenmonchannel.jp": ("karenda", "日本映画専門チャンネル_jp"),
+    "fishingvision.jp": ("karenda", "rch_46"),
+    "wowowplus.jp": ("karenda", "WOWOWプラス_jp"),
+    "disneychannel.jp": ("karenda", "ディズニー・チャンネル_jp"),
+    "j-com-bs_jp": ("karenda", "J-COM-BS_jp"),
+    "bsよしもと_jp": ("karenda", "BSよしもと_jp"),
+    "skya.jp": ("karenda", "rch_49"),
+    "gaorasports.jp": ("karenda", "rch_51"),
+    "atx.jp": ("karenda", "アニメシアター(AT-X)_jp"),
+    "spaceshowertv.jp": ("karenda", "スペースシャワーTV_jp"),
+    "mtv.jp": ("karenda", "MTV_jp"),
+    "mnet.jp": ("karenda", "Mnet_jp"),
+    "vparadise.jp": ("karenda", "V-パラダイス_jp"),
+    "thecinema.jp": ("karenda", "ザ・シネマ_jp"),
+    "kayopops.jp": ("karenda", "rch_85"),
+    "kidsstation.jp": ("karenda", "キッズステーション_jp"),
+    "cartoonnetwork.jp": ("karenda", "カートゥーン-ネットワーク_jp"),
+    "nittelegplus.jp": ("karenda", "日テレジータス_jp"),
+    "nitteleplus.jp": ("karenda", "日テレプラス_jp"),
+    "familygekijyo.jp": ("karenda", "ファミリー劇場_jp"),
+    "mondotv.jp": ("karenda", "MONDOTV_jp"),
+    "tbschannel1.jp": ("karenda", "TBSチャンネル1_jp"),
+    "tbschannel2.jp": ("karenda", "TBSチャンネル2_jp"),
+    "tvasahichannel1.jp": ("karenda", "テレ朝チャンネル1_jp"),
+    "tvasahichannel2.jp": ("karenda", "テレ朝チャンネル2_jp"),
+    "fujitvone.jp": ("karenda", "フジテレビONE_jp"),
+    "fujitvtwo.jp": ("karenda", "フジテレビTWO_jp"),
+    "fujitvnext.jp": ("karenda", "フジテレビNEXT_jp"),
+    "channelneco.jp": ("karenda", "rch_59"),
+    "dlife.jp": ("karenda", "Dlife(ディーライフ)_jp"),
+    "toeichannel.jp": ("karenda", "東映チャンネル_jp"),
+    "fightingtvsamurai.jp": ("karenda", "FIGHTING-TV-サムライ_jp"),
+    "entermeitele.jp": ("karenda", "メ～テレNEXT_jp"),
+    "sportsliveplus.jp": ("karenda", "スポーツライブ+_jp"),
+    "igoshogichannel.jp": ("karenda", "rch_36"),
+    "homedramachannel.jp": ("karenda", "ホームドラマチャンネル_jp"),
+    "channelginga.jp": ("karenda", "チャンネル銀河_jp"),
+    "tabichannel.jp": ("karenda", "旅チャンネル_jp"),
+    "tetsudochannel.jp": ("karenda", "rch_30"),
+    "musicontv.jp": ("karenda", "MUSIC-ON!-TV(エムオン!)_jp"),
+    "musicair.jp": ("karenda", "ミュージック・エア_jp"),
+    "axn.jp": ("karenda", "アクションチャンネル_jp"),
+    "mysterychannel.jp": ("karenda", "ミステリーチャンネル_jp"),
+    "shopchannel.jp": ("karenda", "ショップチャンネル_jp"),
+    "qvc.jp": ("karenda", "rch_102"),
+    "gstv.jp": ("karenda", "rch_112"),
+    "jidaigekisenmonchannel.jp": ("karenda", "時代劇専門チャンネル_jp"),
+    "eiseigekijo.jp": ("karenda", "衛星劇場_jp"),
+    "movieplus.jp": ("karenda", "ムービープラス_jp"),
+    "golfnetwork.jp": ("karenda", "rch_75"),
+    "musicjapantv.jp": ("karenda", "ミュージック・ジャパンTV_jp"),
+    "lalatv.jp": ("karenda", "LaLa-TV_jp"),
+    "takarazukaskystage.jp": ("karenda", "タカラヅカ・スカイ・ステージ_jp"),
+    "nationalgeographic.jp": ("karenda", "ナショナル-ジオグラフィック_jp"),
+    "disneyjunior.jp": ("karenda", "ディズニージュニア_jp"),
+    "discoverychannelsoutheastasia.sg@japan": ("karenda", "ディスカバリーチャンネル_jp"),
+    "animalplanet.jp": ("karenda", "アニマルプラネット_jp"),
+    "history.jp": ("karenda", "rch_43"),
+    "ntvnews24.jp": ("karenda", "日テレNEWS24_jp"),
+    "cnnj.jp": ("karenda", "CNNj_jp"),
+    "bbcnews.uk@asiapacific": ("karenda", "BBCニュース_jp"),
+    "tbsnewscs.jp": ("karenda", "TBS-NEWS_jp"),
 }
 
 
 def download(url: str, destination: Path) -> None:
-    request = urllib.request.Request(url, headers={"User-Agent": "tvjapan-aptv-epg/1.0"})
+    request = urllib.request.Request(url, headers={"User-Agent": "tvjapan-aptv-epg/2.0"})
     with urllib.request.urlopen(request, timeout=120) as response:
         destination.write_bytes(response.read())
 
 
-def normalize_name(value: str) -> str:
-    value = unicodedata.normalize("NFKC", value).lower().replace("&", "and")
-    return re.sub(r"[^a-z0-9\u3040-\u30ff\u3400-\u9fff]+", "", value)
-
-
-def parse_attrs(extinf: str) -> dict[str, str]:
-    return dict(re.findall(r'([\w-]+)="([^"]*)"', extinf))
-
-
-def parse_m3u(path: Path) -> list[dict[str, str]]:
-    lines = path.read_text(encoding="utf-8-sig").splitlines()
-    entries: list[dict[str, str]] = []
-    for index, line in enumerate(lines):
+def parse_m3u_ids(path: Path) -> set[str]:
+    ids: set[str] = set()
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         if not line.startswith("#EXTINF:"):
             continue
-        attrs = parse_attrs(line)
-        name = line.split(",", 1)[1].strip() if "," in line else ""
-        url_index = index + 1
-        while url_index < len(lines) and (
-            not lines[url_index].strip() or lines[url_index].startswith("#")
-        ):
-            url_index += 1
-        url = lines[url_index].strip() if url_index < len(lines) else ""
-        entries.append(
-            {
-                "name": name,
-                "id": attrs.get("tvg-id", ""),
-                "group": attrs.get("group-title", ""),
-                "url": url,
-            }
-        )
-    return entries
+        match = re.search(r'\btvg-id="([^"]+)"', line)
+        if match:
+            ids.add(match.group(1))
+    return ids
 
 
-def epg_inventory(path: Path) -> tuple[set[str], Counter[str]]:
-    channel_ids: set[str] = set()
-    programme_counts: Counter[str] = Counter()
-    for _, element in ET.iterparse(path, events=("start",)):
-        if element.tag == "channel":
-            channel_ids.add(element.attrib.get("id", ""))
-        elif element.tag == "programme":
-            programme_counts[element.attrib.get("channel", "")] += 1
-    return channel_ids, programme_counts
+def parse_xmltv_time(value: str) -> datetime:
+    for pattern in ("%Y%m%d%H%M%S %z", "%Y%m%d%H%M%S%z", "%Y%m%d%H%M%S"):
+        try:
+            parsed = datetime.strptime(value, pattern)
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    raise ValueError(f"Unsupported XMLTV time: {value}")
 
 
-def build_mapping(
-    original: list[dict[str, str]],
-    reference: list[dict[str, str]],
-    epg_ids: set[str],
-    programme_counts: Counter[str],
-) -> tuple[dict[str, str], list[str]]:
-    by_name = {normalize_name(entry["name"]): entry for entry in reference}
-    by_exact_name = {entry["name"]: entry for entry in reference}
-    by_url: dict[str, list[dict[str, str]]] = {}
-    for entry in reference:
-        by_url.setdefault(entry["url"], []).append(entry)
-
-    mapping: dict[str, str] = {}
-    unmatched: list[str] = []
-    for entry in original:
-        original_id = entry["id"]
-        if not original_id:
-            continue
-
-        chosen: dict[str, str] | None = None
-        url_matches = [
-            candidate
-            for candidate in by_url.get(entry["url"], [])
-            if candidate["id"] in epg_ids and programme_counts[candidate["id"]] > 0
-        ]
-        if len(url_matches) == 1:
-            chosen = url_matches[0]
-        else:
-            exact = by_name.get(normalize_name(entry["name"]))
-            if exact and exact["id"] in epg_ids and programme_counts[exact["id"]] > 0:
-                chosen = exact
-            elif entry["name"] in ALIASES:
-                alias = by_exact_name.get(ALIASES[entry["name"]])
-                if alias and alias["id"] in epg_ids and programme_counts[alias["id"]] > 0:
-                    chosen = alias
-
-        if chosen is None:
-            unmatched.append(entry["name"])
-            continue
-
-        reference_id = chosen["id"]
-        previous = mapping.get(reference_id)
-        if previous and previous != original_id:
-            raise RuntimeError(
-                f"Multiple TvJapan IDs map to {reference_id}: {previous}, {original_id}"
-            )
-        mapping[reference_id] = original_id
-
-    return mapping, unmatched
-
-
-def filter_epg(source: Path, destination: Path, mapping: dict[str, str]) -> tuple[int, int]:
-    source_root = ET.parse(source).getroot()
-    output_root = ET.Element(source_root.tag, source_root.attrib)
-    channel_count = 0
-    programme_count = 0
-
-    for element in source_root:
-        if element.tag == "channel":
-            source_id = element.attrib.get("id", "")
-            if source_id not in mapping:
-                continue
-            element.set("id", mapping[source_id])
-            output_root.append(element)
-            channel_count += 1
-        elif element.tag == "programme":
-            source_id = element.attrib.get("channel", "")
-            if source_id not in mapping:
-                continue
-            element.set("channel", mapping[source_id])
-            output_root.append(element)
-            programme_count += 1
-
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    ET.ElementTree(output_root).write(
-        destination, encoding="utf-8", xml_declaration=True, short_empty_elements=True
+def build_epg(
+    tvjapan_path: Path,
+    karenda_path: Path,
+    anime_path: Path,
+    output_path: Path,
+) -> tuple[int, int, int, list[str]]:
+    playlist_ids = parse_m3u_ids(tvjapan_path)
+    active_map = {key: value for key, value in CHANNEL_MAP.items() if key in playlist_ids}
+    roots = {
+        "karenda": ET.parse(karenda_path).getroot(),
+        "anime": ET.parse(anime_path).getroot(),
+    }
+    source_to_original = {
+        (source, source_id): original_id
+        for original_id, (source, source_id) in active_map.items()
+    }
+    root = ET.Element(
+        "tv",
+        {
+            "generator-info-name": "TvJapan APTV current EPG",
+            "source-info-name": "karenda-jp + japanterebi-xmltv",
+        },
     )
-    return channel_count, programme_count
+
+    source_channels: dict[tuple[str, str], ET.Element] = {}
+    for source, source_root in roots.items():
+        for element in source_root:
+            if element.tag == "channel":
+                source_channels[(source, element.attrib.get("id", ""))] = element
+
+    missing: list[str] = []
+    for original_id, (source, source_id) in active_map.items():
+        element = source_channels.get((source, source_id))
+        if element is None:
+            missing.append(original_id)
+            continue
+        cloned = copy.deepcopy(element)
+        cloned.set("id", original_id)
+        root.append(cloned)
+
+    programme_counts: Counter[str] = Counter()
+    current_counts: Counter[str] = Counter()
+    now = datetime.now(timezone.utc)
+    for source, source_root in roots.items():
+        for element in source_root:
+            if element.tag != "programme":
+                continue
+            original_id = source_to_original.get((source, element.attrib.get("channel", "")))
+            if not original_id or original_id in missing:
+                continue
+            cloned = copy.deepcopy(element)
+            cloned.set("channel", original_id)
+            root.append(cloned)
+            programme_counts[original_id] += 1
+            start = parse_xmltv_time(element.attrib.get("start", ""))
+            stop = parse_xmltv_time(element.attrib.get("stop", ""))
+            if start <= now < stop:
+                current_counts[original_id] += 1
+
+    no_programmes = [channel for channel in active_map if programme_counts[channel] == 0]
+    no_current = [channel for channel in active_map if current_counts[channel] == 0]
+    if missing or no_programmes:
+        raise RuntimeError(
+            f"Missing channels: {missing}; channels without programmes: {no_programmes}"
+        )
+    if len(no_current) > max(5, len(active_map) // 10):
+        raise RuntimeError(
+            f"EPG freshness check failed: {len(no_current)} channels have no current programme: "
+            + ", ".join(no_current)
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ET.ElementTree(root).write(
+        output_path, encoding="utf-8", xml_declaration=True, short_empty_elements=True
+    )
+    return len(active_map), sum(programme_counts.values()), len(active_map) - len(no_current), no_current
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=Path("public/epg.xml"))
     parser.add_argument("--tvjapan", type=Path)
-    parser.add_argument("--reference-m3u", type=Path)
-    parser.add_argument("--reference-epg", type=Path)
+    parser.add_argument("--karenda", type=Path)
+    parser.add_argument("--anime", type=Path)
     return parser.parse_args()
 
 
@@ -180,30 +233,24 @@ def main() -> None:
     args = parse_args()
     with tempfile.TemporaryDirectory() as temp_dir:
         temp = Path(temp_dir)
-        original_path = args.tvjapan or temp / "jp_relay.m3u"
-        reference_m3u_path = args.reference_m3u or temp / "jp-playlist.m3u"
-        reference_epg_path = args.reference_epg or temp / "jp-epg-merged.xml"
-
+        tvjapan_path = args.tvjapan or temp / "jp_relay.m3u"
+        karenda_path = args.karenda or temp / "karenda.xml"
+        anime_path = args.anime or temp / "anime.xml"
         if args.tvjapan is None:
-            download(TVJAPAN_M3U, original_path)
-        if args.reference_m3u is None:
-            download(REFERENCE_M3U, reference_m3u_path)
-        if args.reference_epg is None:
-            download(REFERENCE_EPG, reference_epg_path)
+            download(TVJAPAN_M3U, tvjapan_path)
+        if args.karenda is None:
+            download(KARENDA_EPG, karenda_path)
+        if args.anime is None:
+            download(ANIMENOSEKAI_EPG, anime_path)
 
-        original = parse_m3u(original_path)
-        reference = parse_m3u(reference_m3u_path)
-        epg_ids, programme_counts = epg_inventory(reference_epg_path)
-        mapping, unmatched = build_mapping(original, reference, epg_ids, programme_counts)
-        channels, programmes = filter_epg(reference_epg_path, args.output, mapping)
+        channels, programmes, current, no_current = build_epg(
+            tvjapan_path, karenda_path, anime_path, args.output
+        )
 
-    if channels != len(mapping):
-        raise RuntimeError(f"Expected {len(mapping)} channels, wrote {channels}")
-    if programmes <= 0:
-        raise RuntimeError("No programme data was written")
     print(
-        f"Generated {args.output}: {channels} channels, {programmes} programmes; "
-        f"unmatched: {', '.join(unmatched) if unmatched else 'none'}"
+        f"Generated {args.output}: {channels} channels, {programmes} programmes, "
+        f"{current} channels current now; without current programme: "
+        f"{', '.join(no_current) if no_current else 'none'}"
     )
 
 
